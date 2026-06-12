@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Artifact Player — Standalone</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='%23d97757'/></svg>">
+
+<!--
+  ════════════════════════════════════════════════════════════════════════════
+  Artifact Player — single-file standalone edition
+
+  A faithful reimplementation of the ArtifactPlayer.app runtime in one HTML
+  file. Paste or open a Claude artifact (.html / .jsx / .tsx) and it runs:
+    • Babel compiles JSX + TypeScript in the browser
+    • React 18 mounts the default-exported component
+    • A require() shim degrades dozens of npm packages gracefully
+
+  Runtimes are loaded from the local ./lib/ folder (react, react-dom, babel,
+  tailwind — extracted from ArtifactPlayer.app), so the tool is fully offline.
+  Serve the folder over a local HTTP server (relative paths + the preview
+  iframe need an http origin, not file://):
+      python3 -m http.server 8777   →   http://127.0.0.1:8777/artifact-player.html
+
+  SECURITY: the preview iframe uses allow-scripts + allow-same-origin and is
+  served same-origin, so artifact code is NOT sandboxed from this host page —
+  it can reach window.parent. Fine for your own/trusted artifacts; do not run
+  untrusted code here. (allow-same-origin is required so the host can drive the
+  progressive-reveal streaming via the iframe's document / postMessage.)
+  ════════════════════════════════════════════════════════════════════════════
+-->
+
+<!-- ── Bundled runtimes (local — extracted from ArtifactPlayer.app) ──────────
+     The host chrome itself needs none of these; they are loaded here only to
+     warm the browser cache so the preview iframe (same-origin) reuses them. -->
+<script src="lib/react.development.js"></script>
+<script src="lib/react-dom.development.js"></script>
+<script src="lib/babel.standalone.js"></script>
+<script src="lib/tailwind.js"></script>
+
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0d0d0f; --panel: #16161a; --border: #2a2a31; --text: #e7e7ea;
+    --muted: #9a9aa3; --accent: #d97757; --accent-dim: #b85c3e;
+    --ok: #4ade80; --warn: #fbbf24; --err: #ef4444;
+  }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: var(--bg); color: var(--text); display: flex; flex-direction: column; overflow: hidden;
+  }
+  /* ── Top toolbar ── */
+  header {
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  header .logo { font-weight: 600; font-size: 13px; letter-spacing: .2px; }
+  header .logo .dot { color: var(--accent); }
+  header .spacer { flex: 1; }
+  button, label.btn {
+    font: inherit; font-size: 12px; color: var(--text); background: #24242b;
+    border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px;
+    cursor: pointer; user-select: none; white-space: nowrap; transition: background .12s;
+  }
+  button:hover, label.btn:hover { background: #2e2e37; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a0f0a; font-weight: 600; }
+  button.primary:hover { background: var(--accent-dim); }
+  .kbd { font-size: 10px; color: var(--muted); margin-left: 6px; }
+  /* ── Split layout ── */
+  main { flex: 1; display: flex; min-height: 0; }
+  .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .editor-pane { flex: 0 0 42%; border-right: 1px solid var(--border); }
+  .preview-pane { flex: 1; }
+  .pane-head {
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+    font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted);
+    background: var(--panel); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .pane-head .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  /* ── Editor: transparent textarea layered over a highlighted <pre> ── */
+  .editor-wrap { flex: 1; position: relative; min-height: 0; background: #101014; overflow: hidden; }
+  /* Both layers MUST share identical text metrics for the overlay to align. */
+  #code, #highlight {
+    position: absolute; inset: 0; margin: 0; padding: 14px; border: 0;
+    width: 100%; height: 100%; overflow: auto; tab-size: 2;
+    font-family: "SF Mono", "Fira Code", "JetBrains Mono", Menlo, monospace;
+    font-size: 12.5px; line-height: 1.6;
+    white-space: pre; word-wrap: normal;
+  }
+  #highlight { z-index: 1; pointer-events: none; color: #e7e7ea; }
+  #highlight code { font: inherit; }
+  #code {
+    z-index: 2; resize: none; outline: 0;
+    background: transparent; color: transparent; caret-color: #e7e7ea;
+  }
+  #code::selection { background: rgba(217,119,87,.35); }
+  #code::placeholder { color: #55555e; }
+  /* Token colours (one-dark-ish) */
+  .tok-comment { color: #6b7280; font-style: italic; }
+  .tok-string  { color: #a3e635; }
+  .tok-keyword { color: #c084fc; }
+  .tok-tag     { color: #f87171; }
+  .tok-number  { color: #fb923c; }
+  .tok-fn      { color: #60a5fa; }
+  .tok-arrow   { color: #56b6c2; }
+  /* Streaming UI */
+  #run.live { background: #3a3a44; border-color: var(--border); color: var(--text); font-weight: 600; }
+  .streamdot { display: none; color: var(--accent); font-size: 10px; letter-spacing: 0; text-transform: none; animation: pulse 1s ease-in-out infinite; }
+  .streamdot.on { display: inline; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+  .preview-wrap { flex: 1; position: relative; background: #fff; }
+  #frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+  /* ── Console drawer ── */
+  .console {
+    flex: 0 0 auto; max-height: 30%; overflow: auto; background: #0a0a0c;
+    border-top: 1px solid var(--border); font-family: "SF Mono", Menlo, monospace; font-size: 11.5px;
+  }
+  .console:empty::after { content: "Console output appears here…"; color: #55555e; padding: 8px 12px; display: block; }
+  .log { padding: 3px 12px; white-space: pre-wrap; word-break: break-word; border-bottom: 1px solid #16161a; line-height: 1.5; }
+  .log.log-warn { color: var(--warn); }
+  .log.log-error { color: var(--err); }
+  .log.log-debug { color: var(--muted); }
+  .log .lvl { opacity: .5; margin-right: 8px; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="logo">Artifact Player <span class="dot">●</span> <span style="color:var(--muted);font-weight:400">standalone</span></span>
+  <div class="spacer"></div>
+  <label class="btn">📂 Open file<span class="kbd">.html .jsx .tsx</span>
+    <input id="file" type="file" accept=".html,.htm,.jsx,.tsx,.js,.ts" style="display:none">
+  </label>
+  <label class="btn" style="display:flex;align-items:center;gap:6px;cursor:default">✨ Samples
+    <select id="samples" style="font:inherit;font-size:12px;background:#101014;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;cursor:pointer"></select>
+  </label>
+  <button id="run" class="primary">▶ Run <span class="kbd" style="color:#1a0f0a">⌘↵</span></button>
+</header>
+
+<main>
+  <section class="pane editor-pane">
+    <div class="pane-head">
+      Source
+      <div class="right">
+        <span id="streamdot" class="streamdot">● streaming</span>
+        <span id="filename" style="text-transform:none;letter-spacing:0">untitled.tsx</span>
+      </div>
+    </div>
+    <div class="editor-wrap">
+      <pre id="highlight" aria-hidden="true"><code></code></pre>
+      <textarea id="code" spellcheck="false" autocapitalize="off" autocorrect="off" wrap="off"
+                placeholder="Paste a Claude artifact here (JSX / TSX / HTML), then press Run…"></textarea>
+    </div>
+  </section>
+
+  <section class="pane preview-pane">
+    <div class="pane-head">
+      Preview
+      <div class="right">
+        <button id="clearlog" style="padding:3px 8px">Clear console</button>
+      </div>
+    </div>
+    <!-- allow-same-origin is required for progressive-reveal streaming (host needs
+         the iframe's document/postMessage). Trade-off: same-origin artifacts can
+         reach window.parent — only run code you trust. See header comment. -->
+    <div class="preview-wrap"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"></iframe></div>
+    <div id="console" class="console"></div>
+  </section>
+</main>
+
+<!-- ════════════════════════════════════════════════════════════════════════
+     The runtime that executes inside the preview iframe. It is the same logic
+     as the app's runtime.html: error capture, console bridge, require() shim,
+     Babel transform, React mount. The host injects the artifact source via the
+     postMessage channel and this template string.
+     ════════════════════════════════════════════════════════════════════════ -->
+<script>
+const RUNTIME_HTML = String.raw`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Artifact</title>
+<script>
+  // JavaScriptCore/V8: always prepend name+message — error.stack alone may omit it.
+  function formatError(error, fallbackMsg) {
+    if (!error) return String(fallbackMsg || 'Unknown error');
+    var name = error.name || 'Error', msg = error.message || '', stack = error.stack || '';
+    return name + (msg ? ': ' + msg : '') + (stack ? '\n\n' + stack : '');
+  }
+  function showError(msg) {
+    var overlay = document.getElementById('error-overlay');
+    if (!overlay) return;
+    document.getElementById('error-text').textContent = msg;
+    overlay.classList.add('visible');
+  }
+  function hideError() {
+    var overlay = document.getElementById('error-overlay');
+    if (overlay) overlay.classList.remove('visible');
+  }
+  window.onerror = function(message, source, lineno, colno, error) { showError(formatError(error, message)); return true; };
+  window.addEventListener('unhandledrejection', function(e) { showError(formatError(e.reason, 'Unhandled promise rejection')); });
+</scr${""}ipt>
+<script>
+  // Forward console.* to the host window (rendered in the console drawer).
+  (function () {
+    function send(level, args) {
+      var parts = Array.prototype.map.call(args, function(a) {
+        if (a instanceof Error) { var n=a.name||'Error',m=a.message||'',s=a.stack||''; return n+(m?': '+m:'')+(s?'\n'+s:''); }
+        if (a !== null && typeof a === 'object') { try { return JSON.stringify(a, null, 2); } catch (_) { return String(a); } }
+        return String(a);
+      });
+      try { parent.postMessage({ __artifactConsole: true, level: level, message: parts.join(' ') }, '*'); } catch(_) {}
+    }
+    ['log','info','warn','error','debug'].forEach(function(m) {
+      var orig = console[m] ? console[m].bind(console) : function(){};
+      console[m] = function() { orig.apply(console, arguments); send(m, arguments); };
+    });
+  })();
+</scr${""}ipt>
+<!-- React + Babel + Tailwind, served locally (relative to artifact-player.html) -->
+<script src="lib/react.development.js"></scr${""}ipt>
+<script src="lib/react-dom.development.js"></scr${""}ipt>
+<script src="lib/babel.standalone.js"></scr${""}ipt>
+<script src="lib/tailwind.js"></scr${""}ipt>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body, #root { height: 100%; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  #error-overlay { display:none; position:fixed; inset:0; z-index:9999; background:#1a0505; color:#fca5a5; padding:28px; font-family:"SF Mono","Fira Code",monospace; font-size:12px; line-height:1.6; overflow:auto; }
+  #error-overlay.visible { display:block; }
+  #error-overlay h2 { color:#ef4444; font-size:14px; margin-bottom:12px; }
+  #error-overlay pre { white-space:pre-wrap; word-break:break-word; }
+  #error-overlay .hint { margin-top:16px; color:#f87171; font-size:11px; }
+  .__hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="error-overlay" role="alert">
+  <h2>⚠ Render Error</h2>
+  <pre id="error-text"></pre>
+  <p class="hint">Common causes: missing default export · unsupported library · TypeScript syntax error</p>
+</div>
+<script>
+  // Source is injected by the host as a JSON string literal.
+  var __ARTIFACT_SRC = __ARTIFACT_SRC_PLACEHOLDER__;
+
+  // ── Stub factory: every named export becomes a React component built by
+  //    renderFn(name, props). Supports dot-notation sub-components.
+  function _stubLib(libId, renderFn) {
+    return new Proxy({}, { get: function(_, name) {
+      if (name === '__esModule') return true;
+      var Comp = function(props) { return renderFn(name, props); };
+      Comp.displayName = name;
+      return new Proxy(Comp, { get: function(t, sub) {
+        if (sub in t) return t[sub];
+        return function SubComp(props) { return renderFn(name + '.' + sub, props); };
+      }});
+    }});
+  }
+
+  // ── require() shim: real React + best-effort stubs for common packages.
+  function __require(id) {
+    var core = {
+      'react': React, 'react-dom': ReactDOM,
+      'react-dom/client': { createRoot: ReactDOM.createRoot.bind(ReactDOM) },
+      'react/jsx-runtime': { jsx: React.createElement, jsxs: React.createElement, Fragment: React.Fragment },
+      'clsx': function clsx() { return Array.prototype.slice.call(arguments).flat(10).filter(Boolean).join(' '); },
+      'classnames': function cn() { return Array.prototype.slice.call(arguments).flat(10).filter(Boolean).join(' '); },
+    };
+    if (core[id]) return core[id];
+
+    // Icon libraries → stub SVG circle
+    if (id === 'lucide-react' || id.startsWith('lucide') || id.includes('/icons')) {
+      return new Proxy({}, { get: function(_, name) {
+        if (name === '__esModule') return true;
+        return function StubIcon(props) {
+          var p = props || {};
+          return React.createElement('svg', { xmlns:'http://www.w3.org/2000/svg', width:p.size||16, height:p.size||16, viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', strokeWidth:2, strokeLinecap:'round', strokeLinejoin:'round', className:p.className, style:p.style }, React.createElement('circle', { cx:12, cy:12, r:9 }));
+        };
+      }});
+    }
+
+    // UI component libraries → pass-through wrappers
+    if (id.startsWith('@radix-ui') || id.startsWith('@headlessui') || id.includes('/ui/') || id.includes('shadcn') || id.includes('cmdk') || id.includes('vaul')) {
+      return new Proxy({}, { get: function(_, name) {
+        if (name === '__esModule') return true;
+        var Comp = function StubComponent(props) { var p = props || {}; return React.createElement(p.asChild ? React.Fragment : 'div', p, p.children); };
+        return new Proxy(Comp, { get: function(_, sub) { return function StubSub(props) { return React.createElement('div', props || {}, (props || {}).children); }; }});
+      }});
+    }
+
+    // Animation / motion → render children as-is
+    if (id === 'framer-motion' || id.includes('motion')) {
+      var motionTag = function(tag) { return function(props) { return React.createElement(tag, props, (props || {}).children); }; };
+      return new Proxy({ motion: new Proxy({}, { get: function(_, tag) { return motionTag(tag); } }), AnimatePresence: function(p) { return (p||{}).children || null; } }, { get: function(t, k) { return t[k] || motionTag(k); } });
+    }
+
+    // Chart / data-viz → placeholder
+    var chartLibs = ['recharts','chart.js','react-chartjs-2','@nivo','victory','vega','vega-lite','observable-plot','plotly.js','react-vis'];
+    if (chartLibs.some(function(l) { return id === l || id.startsWith(l); })) {
+      return _stubLib(id, function(name) { return React.createElement('div', { style:{ border:'1px dashed #888', padding:16, color:'#888', fontSize:12, display:'flex', alignItems:'center', justifyContent:'center', minHeight:120, borderRadius:6 } }, '[' + name + ' — ' + id + ' not bundled]'); });
+    }
+
+    // D3 — deep chainable proxy
+    if (id === 'd3' || id.startsWith('d3-')) {
+      var _chain = function chain() { return new Proxy(function() { return _chain(); }, { get: function(_, k) { return k === '__esModule' ? true : _chain(); }, apply: function() { return _chain(); } }); };
+      return _chain();
+    }
+
+    // Flow / graph diagrams
+    if (id === 'reactflow' || id === '@xyflow/react' || id === 'cytoscape' || id === 'vis-network' || id === 'vis' || id === '@antv/g6' || id === 'elkjs') {
+      return _stubLib(id, function(name) { return React.createElement('div', { style:{ border:'1px dashed #888', padding:16, color:'#888', fontSize:12, minHeight:200, borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center' } }, '[' + name + ' — ' + id + ' not bundled]'); });
+    }
+
+    // Three.js / WebGL
+    if (id === 'three' || id.startsWith('@react-three') || id.startsWith('three/')) { return _stubLib(id, function() { return null; }); }
+
+    // Date / number formatting
+    if (id === 'date-fns' || id.startsWith('date-fns/') || id === 'dayjs' || id === 'moment' || id === 'luxon') { return _stubLib(id, function() { return '—'; }); }
+
+    // Markdown / syntax highlighting
+    if (id === 'react-markdown' || id === 'marked' || id === 'remark' || id === 'rehype-raw' || id === 'remark-gfm' || id === 'react-syntax-highlighter' || id.startsWith('react-syntax-highlighter/')) {
+      return _stubLib(id, function(name, props) { return React.createElement('pre', { style:{ padding:12, background:'#111', color:'#eee', borderRadius:6, overflow:'auto' } }, (props||{}).children); });
+    }
+
+    console.warn('[Artifact Player] Unsupported import: "' + id + '" — returning {}');
+    return {};
+  }
+
+  // ── Persistent, message-driven renderer ──
+  // The runtime stays loaded; the host pushes source via postMessage and we
+  // re-render into the SAME React root. During streaming, transient compile
+  // errors are swallowed so the last good frame stays on screen.
+  console.log('[Artifact Player] Runtime loaded. readyState=' + document.readyState +
+              ', React=' + (typeof React) + ', ReactDOM=' + (typeof ReactDOM) + ', Babel=' + (typeof Babel));
+  var __root = null;
+  function __getRoot() {
+    if (!__root) __root = ReactDOM.createRoot(document.getElementById('root'));
+    return __root;
+  }
+  // Compile TSX/JSX source → the default-exported component (throws on bad source).
+  function __compile(src) {
+    var result = Babel.transform(src, {
+      presets: [['react', { runtime: 'classic' }], ['typescript', { isTSX: true, allExtensions: true }]],
+      plugins: ['transform-modules-commonjs'],
+      filename: 'artifact.tsx', compact: false, sourceMaps: false, configFile: false, babelrc: false,
+    });
+    var moduleObj = { exports: {} };
+    var fn = new Function(
+      'module','exports','require','React','useState','useEffect','useCallback','useMemo',
+      'useRef','useContext','createContext','useReducer','useLayoutEffect','useId','useDeferredValue','useTransition',
+      result.code
+    );
+    fn(moduleObj, moduleObj.exports, __require, React,
+      React.useState, React.useEffect, React.useCallback, React.useMemo,
+      React.useRef, React.useContext, React.createContext, React.useReducer,
+      React.useLayoutEffect, React.useId, React.useDeferredValue, React.useTransition);
+    return moduleObj.exports['default'];
+  }
+  function __render(src, streaming) {
+    if (!src || !src.trim()) { hideError(); __getRoot().render(null); return; }
+    try {
+      var Component = __compile(src);
+      if (typeof Component !== 'function') {
+        if (streaming) return; // partial code — wait for more
+        showError('No default export found.\n\nYour artifact must export a default React component:\n\n  export default function App() { ... }\n\nGot: ' + (Component === null ? 'null' : typeof Component));
+        return;
+      }
+      hideError();
+      if (!streaming) console.log('[Artifact Player] Mounting component:', Component.name || '(anonymous)');
+      __getRoot().render(React.createElement(Component));
+    } catch (err) {
+      if (streaming) return; // incomplete source — keep the last good frame
+      console.error('[Artifact Player] Transform/mount error:', err);
+      showError(err.stack || err.message || String(err));
+    }
+  }
+
+  // ── Progressive reveal (streaming React) ──
+  // React can't compile half-typed JSX, so instead we render the FULL component
+  // once with every element hidden, then unveil them in document order in step
+  // with the source being typed — a genuine "builds up on screen" effect.
+  var __revealEls = null;
+  function __renderReveal(src) {
+    try {
+      var Component = __compile(src);
+      if (typeof Component !== 'function') { showError('No default export found.'); return; }
+      hideError();
+      __revealEls = null;
+      __getRoot().render(React.createElement(Component));
+      // Collect after React commits, then start fully hidden.
+      requestAnimationFrame(function () { requestAnimationFrame(function () {
+        var root = document.getElementById('root');
+        __revealEls = root ? Array.prototype.slice.call(root.querySelectorAll('*')) : [];
+        __revealEls.forEach(function (el) { el.classList.add('__hidden'); });
+      }); });
+    } catch (err) {
+      console.error('[Artifact Player] Reveal compile error:', err);
+      showError(err.stack || err.message || String(err));
+    }
+  }
+  function __applyReveal(p) {
+    if (!__revealEls) return;
+    var n = Math.ceil(p * __revealEls.length);
+    for (var k = 0; k < __revealEls.length; k++) {
+      __revealEls[k].classList.toggle('__hidden', k >= n);
+    }
+  }
+
+  // Host → runtime messages.
+  window.addEventListener('message', function (e) {
+    var d = e.data || {};
+    if (d.__artifactRender !== undefined)       __render(d.__artifactRender, !!d.streaming);
+    if (d.__artifactRenderReveal !== undefined) __renderReveal(d.__artifactRenderReveal);
+    if (d.__artifactReveal !== undefined)       __applyReveal(d.__artifactReveal);
+  });
+  function __boot() {
+    // Announce readiness, then render any source injected at build time.
+    try { parent.postMessage({ __artifactReady: true }, '*'); } catch (_) {}
+    if (__ARTIFACT_SRC && __ARTIFACT_SRC.trim()) __render(__ARTIFACT_SRC, false);
+  }
+  // Scripts are blocking + at end of body, so the DOM is ready; run now,
+  // falling back to the event only if parsing is somehow still in progress.
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', __boot);
+  } else {
+    __boot();
+  }
+</scr${""}ipt>
+</body>
+</html>`;
+</script>
+
+<!-- ── Host controller ──────────────────────────────────────────────────── -->
+<script>
+const $ = (id) => document.getElementById(id);
+const codeEl = $('code'), frameEl = $('frame'), consoleEl = $('console'), filenameEl = $('filename');
+
+// ── Built-in samples — each exercises a different runtime code path ──────────
+const SAMPLES = {
+  'Counter (hooks + icons)': { file: 'counter.tsx', code: String.raw`import React, { useState } from 'react';
+import { Heart, Star, Zap } from 'lucide-react';
+
+export default function App() {
+  const [count, setCount] = useState(0);
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-orange-50 to-rose-100">
+      <div className="bg-white rounded-2xl shadow-xl p-10 text-center max-w-sm">
+        <div className="flex justify-center gap-3 mb-4 text-orange-500">
+          <Heart /> <Star /> <Zap />
+        </div>
+        <h1 className="text-2xl font-bold text-gray-800 mb-2">Artifact Player</h1>
+        <p className="text-gray-500 mb-6">A standalone single-file runtime.</p>
+        <button
+          onClick={() => setCount(c => c + 1)}
+          className="px-6 py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-xl font-semibold transition">
+          Clicked {count} times
+        </button>
+      </div>
+    </div>
+  );
+}` },
+
+  'Todo list (TypeScript)': { file: 'todos.tsx', code: String.raw`import React, { useState } from 'react';
+import { Plus, Check, Trash2 } from 'lucide-react';
+
+interface Todo { id: number; text: string; done: boolean; }
+
+export default function App() {
+  const [todos, setTodos] = useState<Todo[]>([
+    { id: 1, text: 'Reverse-engineer the .app', done: true },
+    { id: 2, text: 'Build a standalone player', done: true },
+    { id: 3, text: 'Add syntax highlighting', done: false },
+  ]);
+  const [text, setText] = useState<string>('');
+
+  const add = () => {
+    const t = text.trim();
+    if (!t) return;
+    setTodos(prev => [...prev, { id: Date.now(), text: t, done: false }]);
+    setText('');
+  };
+  const toggle = (id: number) => setTodos(p => p.map(t => t.id === id ? { ...t, done: !t.done } : t));
+  const remove = (id: number) => setTodos(p => p.filter(t => t.id !== id));
+
+  const remaining = todos.filter(t => !t.done).length;
+
+  return (
+    <div className="min-h-screen bg-slate-100 py-12 px-4">
+      <div className="max-w-md mx-auto bg-white rounded-2xl shadow-lg overflow-hidden">
+        <div className="bg-slate-800 text-white px-6 py-4">
+          <h1 className="text-xl font-bold">Todos</h1>
+          <p className="text-slate-300 text-sm">{remaining} remaining</p>
+        </div>
+        <div className="p-4 flex gap-2 border-b">
+          <input
+            value={text}
+            onChange={e => setText(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && add()}
+            placeholder="Add a task…"
+            className="flex-1 border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 ring-slate-400" />
+          <button onClick={add} className="bg-slate-800 text-white px-3 rounded-lg"><Plus size={16} /></button>
+        </div>
+        <ul>
+          {todos.map(t => (
+            <li key={t.id} className="flex items-center gap-3 px-4 py-3 border-b last:border-0">
+              <button onClick={() => toggle(t.id)}
+                className={'w-5 h-5 rounded border flex items-center justify-center ' + (t.done ? 'bg-green-500 border-green-500 text-white' : 'border-slate-300')}>
+                {t.done && <Check size={12} />}
+              </button>
+              <span className={'flex-1 text-sm ' + (t.done ? 'line-through text-slate-400' : 'text-slate-700')}>{t.text}</span>
+              <button onClick={() => remove(t.id)} className="text-slate-400 hover:text-red-500"><Trash2 size={16} /></button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}` },
+
+  'useReducer + Context': { file: 'reducer.tsx', code: String.raw`import React, { useReducer, createContext, useContext } from 'react';
+
+const CartContext = createContext(null);
+
+function reducer(state, action) {
+  switch (action.type) {
+    case 'add':    return { ...state, count: state.count + 1, total: state.total + action.price };
+    case 'remove': return { ...state, count: Math.max(0, state.count - 1), total: Math.max(0, state.total - action.price) };
+    case 'reset':  return { count: 0, total: 0 };
+    default:       return state;
+  }
+}
+
+function Summary() {
+  const { state } = useContext(CartContext);
+  return (
+    <div className="text-right">
+      <div className="text-3xl font-bold text-emerald-600">{'$' + state.total.toFixed(2)}</div>
+      <div className="text-sm text-gray-500">{state.count} item(s)</div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [state, dispatch] = useReducer(reducer, { count: 0, total: 0 });
+  const items = [
+    { name: 'Coffee', price: 4.5 },
+    { name: 'Bagel', price: 3.25 },
+    { name: 'Juice', price: 5.0 },
+  ];
+  return (
+    <CartContext.Provider value={{ state, dispatch }}>
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-6">
+        <div className="bg-white rounded-2xl shadow-xl p-8 w-full max-w-sm space-y-4">
+          <div className="flex justify-between items-center">
+            <h1 className="text-xl font-bold text-gray-800">Cart</h1>
+            <Summary />
+          </div>
+          <div className="space-y-2">
+            {items.map(it => (
+              <button key={it.name} onClick={() => dispatch({ type: 'add', price: it.price })}
+                className="w-full flex justify-between bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg px-4 py-3 text-sm font-medium">
+                <span>{it.name}</span><span>{'$' + it.price.toFixed(2)}</span>
+              </button>
+            ))}
+          </div>
+          <button onClick={() => dispatch({ type: 'reset' })}
+            className="w-full text-gray-400 hover:text-gray-600 text-sm py-2">Reset</button>
+        </div>
+      </div>
+    </CartContext.Provider>
+  );
+}` },
+
+  'Charts (recharts stub)': { file: 'charts.tsx', code: String.raw`import React from 'react';
+import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
+
+// recharts is NOT bundled — the require() shim renders a labelled placeholder,
+// so the artifact degrades gracefully instead of crashing.
+export default function App() {
+  const data = [{ x: 'Mon', y: 12 }, { x: 'Tue', y: 19 }, { x: 'Wed', y: 7 }];
+  return (
+    <div className="min-h-screen bg-white p-8">
+      <h1 className="text-2xl font-bold mb-4 text-gray-800">Weekly traffic</h1>
+      <ResponsiveContainer width="100%" height={260}>
+        <LineChart data={data}>
+          <XAxis dataKey="x" /><YAxis /><Tooltip />
+          <Line type="monotone" dataKey="y" stroke="#d97757" />
+        </LineChart>
+      </ResponsiveContainer>
+      <p className="text-sm text-gray-400 mt-4">
+        Charting libraries aren't bundled — the player shows a placeholder for each component.
+      </p>
+    </div>
+  );
+}` },
+
+  'shadcn / Radix UI (stub)': { file: 'ui.tsx', code: String.raw`import React from 'react';
+import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import * as Dialog from '@radix-ui/react-dialog';
+
+// '@/components/ui/*' and '@radix-ui/*' are stubbed as pass-through wrappers.
+export default function App() {
+  return (
+    <div className="min-h-screen bg-zinc-100 flex items-center justify-center p-6">
+      <Card className="bg-white rounded-xl shadow p-6 max-w-sm w-full">
+        <CardHeader>
+          <CardTitle className="text-lg font-bold text-zinc-800">UI library stubs</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3 text-sm text-zinc-600">
+          <p>Imports from shadcn/Radix render as plain wrappers, so layout still flows.</p>
+          <Button className="bg-zinc-900 text-white rounded-lg px-4 py-2">A stubbed Button</Button>
+          <Dialog.Root><Dialog.Trigger className="underline">Dialog.Trigger (passes through)</Dialog.Trigger></Dialog.Root>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}` },
+
+  'Animation (framer-motion)': { file: 'motion.tsx', code: String.raw`import React, { useState } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+
+// framer-motion is stubbed: motion.* renders the underlying tag, AnimatePresence
+// renders its children. No animation, but structure and styling are preserved.
+export default function App() {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="min-h-screen bg-indigo-50 flex flex-col items-center justify-center gap-4 p-6">
+      <button onClick={() => setOpen(o => !o)}
+        className="bg-indigo-600 text-white rounded-lg px-5 py-2 text-sm font-semibold">Toggle</button>
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+            className="bg-white rounded-2xl shadow-xl p-8 text-center max-w-xs">
+            <h1 className="text-xl font-bold text-indigo-800 mb-2">Hello</h1>
+            <p className="text-sm text-gray-500">motion.div rendered as a plain div.</p>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}` },
+
+  'Pure HTML artifact': { file: 'page.html', code: String.raw`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>HTML Artifact</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, sans-serif;
+      min-height: 100vh; display: grid; place-items: center;
+      background: linear-gradient(135deg, #0f172a, #4338ca); color: #fff; }
+    .card { text-align: center; }
+    h1 { font-size: 3rem; margin: 0; }
+    button { margin-top: 1rem; padding: .6rem 1.4rem; border: 0; border-radius: 9px;
+      background: #f97316; color: #1a0f0a; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="t">0</h1>
+    <p>Plain HTML + vanilla JS — rendered verbatim, no React.</p>
+    <button onclick="document.getElementById('t').textContent = ++n">Increment</button>
+  </div>
+  <script>var n = 0;<` + `/script>
+</body>
+</html>` },
+};
+const SAMPLE = SAMPLES['Counter (hooks + icons)'].code;
+
+function logLine(level, message) {
+  const div = document.createElement('div');
+  div.className = 'log log-' + level;
+  div.innerHTML = '<span class="lvl">' + level.toUpperCase() + '</span>';
+  div.appendChild(document.createTextNode(message));
+  consoleEl.appendChild(div);
+  consoleEl.scrollTop = consoleEl.scrollHeight;
+}
+
+const isHTMLArtifact = (s) => /^\s*<!doctype html|^\s*<html[\s>]/i.test(s);
+
+// ── Persistent preview runtime ───────────────────────────────────────────────
+// The iframe keeps the runtime loaded; we push source via postMessage and it
+// re-renders into the same React root. This is what makes streaming smooth —
+// no 3 MB Babel reload or flicker per frame.
+let runtimeReady = false;
+let readyWaiters = [];
+window.addEventListener('message', (e) => {
+  const d = e.data || {};
+  if (d.__artifactConsole) logLine(d.level, d.message);
+  if (d.__artifactReady) { runtimeReady = true; readyWaiters.splice(0).forEach((r) => r()); }
+});
+// Load the React runtime into the iframe (empty source) and resolve when ready.
+function ensureRuntime() {
+  return new Promise((resolve) => {
+    if (runtimeReady) return resolve();
+    readyWaiters.push(resolve);
+    if (readyWaiters.length === 1) {
+      const doc = RUNTIME_HTML.replace('__ARTIFACT_SRC_PLACEHOLDER__', () => JSON.stringify(''));
+      frameEl.srcdoc = doc;
+    }
+  });
+}
+
+// ── Syntax highlighting ─────────────────────────────────────────────────────
+// A transparent <textarea> is layered over this highlighted <pre>; we re-tokenise
+// on every edit and mirror the scroll position. Self-contained regex tokenizer —
+// no external highlighter dependency, so it stays offline.
+const hlEl = $('highlight').firstElementChild, hlPre = $('highlight');
+const HL_RULES = [
+  ['comment', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
+  ['string',  /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/],
+  ['arrow',   /=>/],
+  ['keyword', /\b(?:import|from|export|default|function|return|const|let|var|if|else|for|while|switch|case|break|continue|new|class|extends|typeof|instanceof|await|async|yield|try|catch|finally|throw|delete|void|this|super|null|undefined|true|false|interface|type|enum|implements|readonly|namespace|as|in|of)\b/],
+  ['tag',     /<\/?[A-Za-z][\w.\-]*|\/>/],
+  ['number',  /\b0x[\da-fA-F]+\b|\b\d+(?:\.\d+)?\b/],
+  ['fn',      /[A-Za-z_$][\w$]*(?=\s*\()/],
+];
+const HL_RE = new RegExp(HL_RULES.map(([n, re]) => '(?<' + n + '>' + re.source + ')').join('|'), 'g');
+const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+function highlight(code) {
+  let out = '', last = 0, m;
+  HL_RE.lastIndex = 0;
+  while ((m = HL_RE.exec(code))) {
+    if (m[0] === '') { HL_RE.lastIndex++; continue; }
+    out += esc(code.slice(last, m.index));
+    const cls = Object.keys(m.groups).find((k) => m.groups[k] != null);
+    out += '<span class="tok-' + cls + '">' + esc(m[0]) + '</span>';
+    last = m.index + m[0].length;
+  }
+  // trailing newline keeps the final blank line visible/aligned
+  return out + esc(code.slice(last)) + '\n';
+}
+function refreshHL() { hlEl.innerHTML = highlight(codeEl.value); syncScroll(); }
+function syncScroll() { hlPre.scrollTop = codeEl.scrollTop; hlPre.scrollLeft = codeEl.scrollLeft; }
+function setCode(value, filename) {
+  codeEl.value = value;
+  if (filename) filenameEl.textContent = filename;
+  refreshHL();
+}
+codeEl.addEventListener('input', refreshHL);
+codeEl.addEventListener('scroll', syncScroll);
+// Tab inserts two spaces instead of moving focus
+codeEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const s = codeEl.selectionStart, en = codeEl.selectionEnd;
+    codeEl.value = codeEl.value.slice(0, s) + '  ' + codeEl.value.slice(en);
+    codeEl.selectionStart = codeEl.selectionEnd = s + 2;
+    refreshHL();
+  }
+});
+
+// ── Samples dropdown ─────────────────────────────────────────────────────────
+const sel = $('samples');
+Object.keys(SAMPLES).forEach((name) => {
+  const opt = document.createElement('option');
+  opt.value = name; opt.textContent = name;
+  sel.appendChild(opt);
+});
+sel.addEventListener('change', () => {
+  const s = SAMPLES[sel.value];
+  if (s) stream(s.code, s.file);
+});
+
+// ── Streaming simulation ─────────────────────────────────────────────────────
+// Left: types the source out character-by-character (like watching Claude write).
+// Right: genuinely builds up in step with the typing. Half-typed JSX/HTML can't
+// be rendered incrementally, so BOTH modes use the same trick — render the FULL
+// artifact once with every element hidden, then unveil elements in document order
+// (parent before child) as the matching source streams in:
+//   • React artifacts: the runtime renders + hides, host drives reveal via postMessage.
+//   • HTML artifacts: host loads the doc, hides body elements, reveals them directly.
+let streaming = false, streamTimer = null, streamGen = 0;
+function setStreamUI(on) {
+  streaming = on;
+  const btn = $('run');
+  btn.classList.toggle('live', on);
+  btn.innerHTML = on ? '■ Stop' : '▶ Run <span class="kbd" style="color:#1a0f0a">⌘↵</span>';
+  $('streamdot').classList.toggle('on', on);
+  codeEl.readOnly = on;
+}
+function stopStream() {
+  streamGen++;                 // invalidate any in-flight stream awaiting a resolve
+  if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+  if (streaming) setStreamUI(false);
+}
+// Inject the hide stylesheet into an HTML artifact's document and return its
+// body elements in document order, so the host can unveil them like the runtime.
+function prepareHtmlReveal(doc) {
+  const style = doc.createElement('style');
+  style.textContent = '.__hidden{display:none !important}';
+  (doc.head || doc.documentElement).appendChild(style);
+  const els = Array.from(doc.body ? doc.body.querySelectorAll('*') : []);
+  els.forEach((e) => e.classList.add('__hidden'));
+  return els;
+}
+async function stream(srcArg, fileArg) {
+  if (streaming && srcArg == null) { stopStream(); return; }   // button/⌘↵ toggles off
+  stopStream();
+  const gen = ++streamGen;                                      // this stream's identity
+  const superseded = () => gen !== streamGen;                  // a newer stream (or stop) took over
+  const full = srcArg != null ? srcArg
+             : (codeEl.value.trim() ? codeEl.value : (SAMPLES[sel.value] ? SAMPLES[sel.value].code : SAMPLE));
+  const file = fileArg || filenameEl.textContent || 'artifact.tsx';
+  const html = isHTMLArtifact(full);
+  consoleEl.innerHTML = '';
+  setStreamUI(true);
+  setCode('', file);
+
+  // Render the FULL artifact once, hidden, then return a reveal(p) function that
+  // unveils elements in document order. Same illusion for both modes.
+  let reveal;
+  if (html) {
+    runtimeReady = false;
+    frameEl.srcdoc = full;
+    await new Promise((res) => {                          // resolve on load, with a safety timeout
+      const to = setTimeout(res, 5000);
+      frameEl.addEventListener('load', () => { clearTimeout(to); res(); }, { once: true });
+    });
+    if (superseded()) return;
+    const els = prepareHtmlReveal(frameEl.contentDocument);
+    reveal = (p) => { const n = Math.ceil(p * els.length); els.forEach((e, k) => e.classList.toggle('__hidden', k >= n)); };
+  } else {
+    await ensureRuntime();
+    if (superseded()) return;
+    frameEl.contentWindow.postMessage({ __artifactRenderReveal: full }, '*');
+    reveal = (p) => { if (frameEl.contentWindow) frameEl.contentWindow.postMessage({ __artifactReveal: p }, '*'); };
+  }
+
+  let i = 0;
+  const total = full.length;
+  const burst = Math.max(1, Math.floor(total / 1200));   // bound tick count (and highlight cost) for big files
+  const tick = () => {
+    if (superseded()) return;
+    i = Math.min(total, i + burst + Math.floor(Math.random() * 4));
+    codeEl.value = full.slice(0, i);
+    refreshHL();
+    codeEl.scrollTop = codeEl.scrollHeight; syncScroll();         // follow the caret
+    reveal(i / total);                                            // unveil in step with typing
+    if (i >= total) {
+      reveal(1);
+      logLine('info', '[Artifact Player] Stream complete (' + total + ' chars).');
+      setStreamUI(false); streamTimer = null;
+      return;
+    }
+    const delay = full.charCodeAt(i - 1) === 10 ? 45 : (12 + Math.random() * 20);  // pause at newlines
+    streamTimer = setTimeout(tick, delay);
+  };
+  tick();
+}
+
+// ── Wiring ───────────────────────────────────────────────────────────────────
+// Run IS stream: the only action streams the current source (and toggles to Stop).
+$('run').addEventListener('click', () => stream());
+$('clearlog').addEventListener('click', () => { consoleEl.innerHTML = ''; });
+$('file').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => stream(reader.result, f.name);
+  reader.readAsText(f);
+});
+// ⌘↵ / Ctrl+↵ to run (stream)
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); stream(); }
+});
+
+// First render also streams.
+setCode(SAMPLE, 'counter.tsx');
+window.addEventListener('load', () => stream(SAMPLE, 'counter.tsx'));
+</script>
+</body>
+</html>
